@@ -232,7 +232,7 @@ st.markdown(RESPONSIVE_CSS, unsafe_allow_html=True)
 # ══════════════════════════════════════════════════════════════════════════
 RESET_CODE_TTL_SECONDS = 600  # 10 minutes
 RESET_MAX_ATTEMPTS = 5
-MIN_PASSWORD_LEN = 8
+RESET_RESEND_COOLDOWN_SECONDS = 30  # a second tap within this time does NOT send a second email
 
 # Set these in .streamlit/secrets.toml (or as environment variables):
 #   SENDER_EMAIL = "you@gmail.com"
@@ -303,7 +303,8 @@ def send_reset_code(receiver_email, code):
         return False
 
 
-RESET_STATE_KEYS = ("reset_code_sent", "reset_code", "reset_code_username", "reset_code_expiry", "reset_attempts")
+RESET_STATE_KEYS = ("reset_code_sent", "reset_code", "reset_code_username", "reset_code_expiry", "reset_attempts",
+                    "reset_last_send_at")
 
 
 def _clear_reset_state():
@@ -329,16 +330,18 @@ def _reset_rate_record(username):
 
 
 def _find_account(usernames, text):
-    """Match what the person typed to an account: username (any case) or email address."""
+    """Match what the person typed to an account. Returns (account_key or None, email_is_shared).
+    A username always wins; an email address may belong to several accounts."""
     text = text.strip()
     if text in usernames:
-        return text
+        return text, False
     if text.lower() in usernames:
-        return text.lower()
-    for key, data in usernames.items():
-        if str((data or {}).get("email", "")).strip().lower() == text.lower() and text:
-            return key
-    return None
+        return text.lower(), False
+    matches = [k for k, d in usernames.items()
+               if text and str((d or {}).get("email", "")).strip().lower() == text.lower()]
+    if len(matches) == 1:
+        return matches[0], False
+    return None, len(matches) > 1
 
 
 def _mask_email(email):
@@ -347,11 +350,27 @@ def _mask_email(email):
 
 
 def _password_problem(pw):
-    if len(pw) < MIN_PASSWORD_LEN:
-        return f"Password must be at least {MIN_PASSWORD_LEN} characters."
-    if not (re.search(r"[A-Za-z]", pw) and re.search(r"\d", pw)):
-        return "Password must include at least one letter and one number."
+    """No strength rules. Only: not empty, and short enough for bcrypt (it can't hash more than 72 bytes)."""
+    if not pw:
+        return "Please enter a password."
+    if len(pw.encode("utf-8")) > 72:
+        return "That password is too long. Please use 72 characters or fewer."
     return None
+
+
+def _signup_problem(users, name, email, username, pw, confirm):
+    """Checks for the sign-up form. The same email may be used for any number of accounts."""
+    if not (name.strip() and email.strip() and username.strip()):
+        return "Please fill in your name, email and username."
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email.strip()):
+        return "Please enter a valid email address."
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,30}", username.strip()):
+        return "Usernames can use letters, numbers, dots, dashes and underscores (no spaces), up to 30 characters."
+    if username.strip().lower() in {str(k).lower() for k in users}:
+        return "That username is already taken. Please choose another."
+    if pw != confirm:
+        return "Passwords do not match."
+    return _password_problem(pw)
 
 
 @st.cache_data(show_spinner=False)
@@ -552,15 +571,29 @@ if st.session_state.get("authentication_status") is not True:
             st.button("Forgot password?", key="to_reset", on_click=_set_auth_view, args=("reset",))
             st.button("New here? Create an account", key="to_signup", on_click=_set_auth_view, args=("signup",))
         elif auth_view == "signup":
-            try:
-                result = authenticator.register_user()
-                if result:
-                    email, username, name = result
-                    if email:
-                        st.success("Account created! Tap “Log in” below to sign in.")
-                        save_config()
-            except Exception as e:
-                st.error(e)
+            with st.form("signup_form"):
+                su_name = st.text_input("Full name", key="su_name")
+                su_email = st.text_input("Email", key="su_email")
+                su_username = st.text_input("Username", key="su_username")
+                su_password = st.text_input("Password", type="password", key="su_password")
+                su_confirm = st.text_input("Repeat password", type="password", key="su_confirm")
+                su_submitted = st.form_submit_button("Register")
+            if su_submitted:
+                users = config["credentials"]["usernames"]
+                problem = _signup_problem(users, su_name, su_email, su_username, su_password, su_confirm)
+                if problem:
+                    st.error(problem)
+                else:
+                    users[su_username.strip().lower()] = {
+                        "email": su_email.strip(),
+                        "name": su_name.strip(),
+                        "password": bcrypt.hashpw(su_password.encode("utf-8"), bcrypt.gensalt()).decode(),
+                        "failed_login_attempts": 0,
+                        "logged_in": False,
+                        "roles": [],
+                    }
+                    save_config()
+                    st.success("Account created! Tap “Log in” below to sign in.")
             st.button("Already have an account? Log in", key="to_login", on_click=_set_auth_view, args=("login",))
         else:  # reset
             st.subheader("🔐 Reset Password")
@@ -573,30 +606,47 @@ if st.session_state.get("authentication_status") is not True:
                     st.error("Please enter your username or email.")
                 else:
                     usernames = config["credentials"]["usernames"]
-                    account_key = _find_account(usernames, reset_username)
+                    account_key, email_is_shared = _find_account(usernames, reset_username)
                     user_data = usernames.get(account_key) if account_key else None
                     user_email = (user_data or {}).get("email", "")
 
-                    _clear_reset_state()
-                    if not user_data:
-                        print(f"[reset email] no account matches {reset_username[:3]}...")
-                        st.error("We couldn't find an account with that username or email. "
-                                 "Check the spelling, or create a new account.")
-                    elif not user_email:
-                        st.error("That account has no email address on file, so a code can't be sent.")
-                    elif not _reset_rate_allowed(account_key):
-                        st.error("Too many reset emails were sent for this account. Please wait an hour and try again.")
+                    # A double-tap (or a rerun that interrupts a slow send) must not send a second email.
+                    just_sent = (
+                        account_key is not None
+                        and st.session_state.get("reset_code_sent")
+                        and st.session_state.get("reset_code_username") == account_key
+                        and time.time() - st.session_state.get("reset_last_send_at", 0) < RESET_RESEND_COOLDOWN_SECONDS
+                    )
+                    if just_sent:
+                        st.success(f"A reset code was sent to {_mask_email(user_email)}. "
+                                   "It can take a minute, so check your spam folder too.")
                     else:
-                        code = str(secrets.randbelow(900000) + 100000)
-                        if send_reset_code(user_email, code):  # shows its own error if sending fails
-                            _reset_rate_record(account_key)
+                        _clear_reset_state()
+                        if email_is_shared:
+                            st.error("More than one account uses that email address. Please enter your username instead.")
+                        elif not user_data:
+                            print(f"[reset email] no account matches {reset_username[:3]}...")
+                            st.error("We couldn't find an account with that username or email. "
+                                     "Check the spelling, or create a new account.")
+                        elif not user_email:
+                            st.error("That account has no email address on file, so a code can't be sent.")
+                        elif not _reset_rate_allowed(account_key):
+                            st.error("Too many reset emails were sent for this account. Please wait an hour and try again.")
+                        else:
+                            code = str(secrets.randbelow(900000) + 100000)
+                            # Remember the code BEFORE sending, so the session always matches the one email that goes out.
                             st.session_state.reset_code = code
                             st.session_state.reset_code_username = account_key
                             st.session_state.reset_code_expiry = time.time() + RESET_CODE_TTL_SECONDS
                             st.session_state.reset_code_sent = True
                             st.session_state.reset_attempts = 0
-                            st.success(f"A reset code was sent to {_mask_email(user_email)}. "
-                                       "It can take a minute, so check your spam folder too.")
+                            st.session_state.reset_last_send_at = time.time()
+                            if send_reset_code(user_email, code):  # shows its own error if sending fails
+                                _reset_rate_record(account_key)
+                                st.success(f"A reset code was sent to {_mask_email(user_email)}. "
+                                           "It can take a minute, so check your spam folder too.")
+                            else:
+                                _clear_reset_state()
 
             if st.session_state.get("reset_code_sent"):
                 st.divider()
@@ -633,10 +683,20 @@ if st.session_state.get("authentication_status") is not True:
 
                     else:
                         hashed = bcrypt.hashpw(new_password.encode(), bcrypt.gensalt()).decode()
-                        config["credentials"]["usernames"][stored_user]["password"] = hashed
+                        account = config["credentials"]["usernames"][stored_user]
+                        account["password"] = hashed
+                        if "failed_login_attempts" in account:
+                            account["failed_login_attempts"] = 0
                         save_config()
-                        st.success("✅ Password reset successfully! Please login with your new password.")
                         _clear_reset_state()
+                        # Log the person straight in (same session keys streamlit-authenticator sets on a normal login).
+                        st.session_state["authentication_status"] = True
+                        st.session_state["username"] = stored_user
+                        st.session_state["name"] = account.get("name", stored_user)
+                        st.session_state["email"] = account.get("email", "")
+                        st.session_state["roles"] = account.get("roles")
+                        st.toast("Password updated. You're logged in!")
+                        st.rerun()  # the next run sees authentication_status == True and opens the app
     st.stop()
 
 # Signed in. After a log-out the user starts from the welcome screen again.
@@ -1121,11 +1181,12 @@ st.markdown(MENU_CSS, unsafe_allow_html=True)
 if ss.get("_last_user") != CURRENT_USER:
     for _k in list(ss.keys()):
         if _k.startswith(("an_", "df_", "pg_")) or _k in (
-            "chat_history", "current_plan", "diet_result", "diet_plan", "viewing_session", "drill_filter",
+            "chat_history", "current_plan", "diet_result", "diet_plan", "drill_filter",
         ):
             del ss[_k]
     ss._last_user = CURRENT_USER
     ss.sub = None
+    ss.viewing_session = None  # must always exist: the History page reads it
 
 # Streamlit forgets a widget's value when its page isn't drawn. These forms span several
 # sub-pages, so re-assign their values on every run to keep them.
