@@ -241,7 +241,7 @@ SENDER_EMAIL = str(_secret("SENDER_EMAIL")).strip()
 SENDER_PASSWORD = str(_secret("SENDER_PASSWORD")).replace(" ", "")
 
 
-def send_reset_code(receiver_email, code):
+def send_reset_code(receiver_email, code, username):
     if not SENDER_EMAIL or not SENDER_PASSWORD:
         st.error("Email sending isn't configured. Set SENDER_EMAIL and SENDER_PASSWORD in your secrets.")
         return False
@@ -259,8 +259,8 @@ def send_reset_code(receiver_email, code):
         <body style="font-family: Arial, sans-serif; background-color: #0a0e17; padding: 30px;">
             <div style="max-width: 480px; margin: auto; background: #111a2b; border-radius: 16px; padding: 32px;">
                 <h2 style="color: #22d3ee;">⚽ Pitch AI</h2>
-                <p style="color: #f2f5fa;">Hi there! You requested a password reset.</p>
-                <p style="color: #f2f5fa;">Your reset code is:</p>
+                <p style="color: #f2f5fa;">Hello {html.escape(str(username))}! You requested a password reset.</p>
+                <p style="color: #f2f5fa;">Your code is:</p>
                 <div style="text-align: center; margin: 24px 0;">
                     <span style="font-size: 2.5rem; font-weight: 800; letter-spacing: 8px; color: #22d3ee;">
                         {code}
@@ -275,7 +275,7 @@ def send_reset_code(receiver_email, code):
         """
 
         plain_body = (
-            f"Your Pitch AI reset code is: {code}\n\n"
+            f"Hello {username}! You requested a password reset.\n\nYour code is: {code}\n\n"
             f"It expires in {RESET_CODE_TTL_SECONDS // 60} minutes. If you did not request this, ignore this email."
         )
         msg.attach(MIMEText(plain_body, "plain", "utf-8"))  # plain-text part helps avoid spam filters
@@ -330,18 +330,13 @@ def _reset_rate_record(username):
 
 
 def _find_account(usernames, text):
-    """Match what the person typed to an account. Returns (account_key or None, email_is_shared).
-    A username always wins; an email address may belong to several accounts."""
+    """Match what the person typed to an account by USERNAME only (any capitalisation). Never by email."""
     text = text.strip()
     if text in usernames:
-        return text, False
+        return text
     if text.lower() in usernames:
-        return text.lower(), False
-    matches = [k for k, d in usernames.items()
-               if text and str((d or {}).get("email", "")).strip().lower() == text.lower()]
-    if len(matches) == 1:
-        return matches[0], False
-    return None, len(matches) > 1
+        return text.lower()
+    return None
 
 
 def _mask_email(email):
@@ -426,7 +421,7 @@ def _set_auth_view(view):
 AUTH_SUBTITLES = {
     "login": "Welcome back. Log in to continue.",
     "signup": "Create your account to get started.",
-    "reset": "Reset your password with a code sent to your email.",
+    "reset": "Enter your username to get a reset code by email.",
 }
 
 AUTH_CSS = """
@@ -597,16 +592,18 @@ if st.session_state.get("authentication_status") is not True:
             st.button("Already have an account? Log in", key="to_login", on_click=_set_auth_view, args=("login",))
         else:  # reset
             st.subheader("🔐 Reset Password")
-            st.write("Enter your username or email and we'll send a reset code to your registered email.")
+            st.write("Enter your username and we'll send a reset code to the email address registered to that account.")
 
-            reset_username = st.text_input("Username or email", key="reset_username_input").strip()
+            reset_username = st.text_input("Username", key="reset_username_input").strip()
 
             if st.button("Send Reset Code 📧", key="send_code_btn"):
                 if not reset_username:
-                    st.error("Please enter your username or email.")
+                    st.error("Please enter your username.")
+                elif "@" in reset_username:
+                    st.error("Please enter your username, not your email address.")
                 else:
                     usernames = config["credentials"]["usernames"]
-                    account_key, email_is_shared = _find_account(usernames, reset_username)
+                    account_key = _find_account(usernames, reset_username)
                     user_data = usernames.get(account_key) if account_key else None
                     user_email = (user_data or {}).get("email", "")
 
@@ -622,11 +619,9 @@ if st.session_state.get("authentication_status") is not True:
                                    "It can take a minute, so check your spam folder too.")
                     else:
                         _clear_reset_state()
-                        if email_is_shared:
-                            st.error("More than one account uses that email address. Please enter your username instead.")
-                        elif not user_data:
+                        if not user_data:
                             print(f"[reset email] no account matches {reset_username[:3]}...")
-                            st.error("We couldn't find an account with that username or email. "
+                            st.error("We couldn't find an account with that username. "
                                      "Check the spelling, or create a new account.")
                         elif not user_email:
                             st.error("That account has no email address on file, so a code can't be sent.")
@@ -641,7 +636,7 @@ if st.session_state.get("authentication_status") is not True:
                             st.session_state.reset_code_sent = True
                             st.session_state.reset_attempts = 0
                             st.session_state.reset_last_send_at = time.time()
-                            if send_reset_code(user_email, code):  # shows its own error if sending fails
+                            if send_reset_code(user_email, code, account_key):  # shows its own error if sending fails
                                 _reset_rate_record(account_key)
                                 st.success(f"A reset code was sent to {_mask_email(user_email)}. "
                                            "It can take a minute, so check your spam folder too.")
